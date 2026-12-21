@@ -402,6 +402,12 @@ internal static class ExpertiseEndpoints
         var logger = loggerFactory.CreateLogger("ExpertiseApi.Endpoints.BatchIntake");
         var results = new BatchEntryResult[requests.Count];
 
+        // Cancellation is never turned into a response body: by the time
+        // OperationCanceledException is raised the client has almost always
+        // disconnected and Kestrel has already aborted the connection, so writing a
+        // 207 body is wasted work on a socket nobody reads. Log the phase and let the
+        // exception propagate so the framework maps it to 499/abort.
+
         // Phase 1: Validate and collect
         var validItems = new List<(int Index, CreateExpertiseRequest Request)>();
         for (var i = 0; i < requests.Count; i++)
@@ -453,12 +459,10 @@ internal static class ExpertiseEndpoints
             var texts = validItems.Select(v => EmbeddingService.BuildInputText(v.Request.Title, v.Request.Body));
             embeddings = await embeddingService.GenerateBatchAsync(texts, ct);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
-            foreach (var (index, _) in validItems)
-                results[index] = new BatchEntryResult(index, BatchEntryStatus.Failed, null, "Request was cancelled.");
-
-            return Results.Json(results.ToList(), statusCode: 207);
+            logger.LogInformation(ex, "Batch embedding cancelled; letting the request abort");
+            throw;
         }
         catch (Exception ex) when (ex is InvalidOperationException
                                       or HttpRequestException
@@ -476,7 +480,8 @@ internal static class ExpertiseEndpoints
             // sequences exceeding positional limits) and any HTTP-backed
             // backend (HttpRequestException, TimeoutException).
             // Process-fatal exceptions (OOM, AVE) and OperationCanceledException
-            // (handled by the sibling catch above) propagate by exclusion.
+            // (deliberately not turned into a response; see the sibling catch above)
+            // propagate by exclusion.
             logger.LogWarning(ex, "Batch embedding generation failed");
 
             foreach (var (index, _) in validItems)
@@ -490,12 +495,10 @@ internal static class ExpertiseEndpoints
             var validRequests = validItems.Select(v => v.Request).ToList();
             dedupResults = await dedup.CheckBatchAsync(validRequests, embeddings, tenantContext, ct);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
-            foreach (var (index, _) in validItems)
-                results[index] = new BatchEntryResult(index, BatchEntryStatus.Failed, null, "Request was cancelled.");
-
-            return Results.Json(results.ToList(), statusCode: 207);
+            logger.LogInformation(ex, "Batch deduplication cancelled; letting the request abort");
+            throw;
         }
         catch (Exception ex) when (ex is DbException
                                       or DbUpdateException
@@ -535,11 +538,14 @@ internal static class ExpertiseEndpoints
                 var created = await repo.CreateAsync(BuildEntry(request, embedding, tenantContext, originInstanceId), tenantContext, ct);
                 results[index] = new BatchEntryResult(index, BatchEntryStatus.Created, created.Id, null);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException ex)
             {
-                for (var k = j; k < validItems.Count; k++)
-                    results[validItems[k].Index] = new BatchEntryResult(validItems[k].Index, BatchEntryStatus.Failed, null, "Request was cancelled.");
-                break;
+                if (logger.IsEnabled(LogLevel.Information))
+                {
+                    logger.LogInformation(ex, "Batch entry {Index} creation cancelled; letting the request abort", index);
+                }
+
+                throw;
             }
             catch (Exception ex) when (ex is DbException
                                           or DbUpdateException
